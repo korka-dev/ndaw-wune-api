@@ -62,10 +62,14 @@ class TestChangePasswordRequest:
         req = ChangePasswordRequest(new_password="NouveauMdp1", confirm_password="NouveauMdp1")
         assert req.new_password == "NouveauMdp1"
 
-    def test_too_short_raises(self):
-        with pytest.raises(ValidationError) as exc_info:
-            ChangePasswordRequest(new_password="Ab1", confirm_password="Ab1")
-        assert "8" in str(exc_info.value)
+    def test_short_password_accepted(self):
+        """Pas de longueur minimale imposée (choix ARED)."""
+        req = ChangePasswordRequest(new_password="Ab1", confirm_password="Ab1")
+        assert req.new_password == "Ab1"
+
+    def test_empty_password_raises(self):
+        with pytest.raises(ValidationError):
+            ChangePasswordRequest(new_password="", confirm_password="")
 
     @pytest.mark.skip(reason="Règle de composition (majuscule) à faire valider par ARED — fiche APP-08")
     def test_no_uppercase_raises(self):
@@ -118,10 +122,10 @@ class TestResetPasswordRequest:
                 confirm_password="DifferentMdp1",
             )
 
-    def test_weak_password_raises(self):
+    def test_empty_password_raises(self):
         with pytest.raises(ValidationError):
             ResetPasswordRequest(
                 identifier="user@example.com",
-                new_password="weak",
-                confirm_password="weak",
+                new_password="",
+                confirm_password="",
             )

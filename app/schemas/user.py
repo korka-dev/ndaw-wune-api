@@ -69,11 +69,9 @@ class UserCreate(BaseModel):
     @field_validator("password")
     @classmethod
     def password_min_length(cls, v: Optional[str]) -> Optional[str]:
-        # APP-08 : même politique minimale que le changement et le reset.
+        # Pas de longueur minimale imposée (choix ARED) ; vide = mot de passe par défaut.
         if v is None or not v.strip():
             return None
-        if len(v.strip()) < 8:
-            raise ValueError("Le mot de passe doit contenir au moins 8 caractères.")
         return v.strip()
 
     @model_validator(mode="after")
@@ -153,8 +151,9 @@ class SetPasswordRequest(BaseModel):
     @classmethod
     def min_length(cls, v: str) -> str:
         v = v.strip()
-        if len(v) < 8:
-            raise ValueError("Le mot de passe doit contenir au moins 8 caractères.")
+        # Pas de longueur minimale imposée (choix ARED) : seul le vide est refusé.
+        if not v:
+            raise ValueError("Le mot de passe ne peut pas être vide.")
         return v
 
 

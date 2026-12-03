@@ -70,9 +70,10 @@ class TestPasswordNotInGeneralUpdate:
 
 
 class TestCreatePasswordPolicy:
-    def test_short_password_rejected(self):
-        with pytest.raises(ValidationError):
-            UserCreate(name="A", phone="770000000", password="court", role=UserRole.enseignant)
+    def test_short_password_accepted(self):
+        """Pas de longueur minimale imposée (choix ARED)."""
+        u = UserCreate(name="A", phone="770000000", password="court", role=UserRole.enseignant)
+        assert u.password == "court"
 
     def test_empty_password_means_server_default(self):
         u = UserCreate(name="A", phone="770000000", password="  ", role=UserRole.enseignant)
