@@ -393,6 +393,65 @@ async def test_logs_utilisation_dans_archive(client, tag):
     assert "timer" not in {x["feature"] for x in stats["by_feature"]}
 
 
+async def test_logs_admin_affichent_seances_et_durees(client, tag):
+    """Page des logs : colonnes Séance et Durée remplies depuis la table des séances."""
+    t = await _terrain(client, tag)
+    j = datetime(2026, 6, 15, 9, 0, tzinfo=timezone.utc)
+
+    def seance(h, **k):
+        base = dict(teacher_id=t["tuteur"].id, session_id=t["camp"].id, date_seance=j, classe="CE1",
+                    matiere="Lecture", status=SeanceStatus.terminee, started_at=j + timedelta(hours=h))
+        return Seance(**{**base, **k})
+
+    async with AsyncSessionLocal() as s:
+        mesuree = seance(0, finished_at=j + timedelta(minutes=45), duree_minutes=45, cloture_mode="tuteur")
+        oubliee = seance(1, auto_closed=True, cloture_mode="automatique")
+        en_cours = seance(2, status=SeanceStatus.en_cours, matiere=None)
+        manquee = seance(3, status=SeanceStatus.manquee, started_at=None, duree_minutes=0)
+        s.add_all([mesuree, oubliee, en_cours, manquee])
+        await s.commit()
+        ids = [str(x.id) for x in (en_cours, oubliee, mesuree)]
+    await client.post(USAGE, headers=t["ht"], json={"events": [
+        {"feature": "rapports", "at": "2026-06-15T09:30:00Z", "duration_seconds": 20}]})
+
+    p = {"date_from": "2026-06-15", "date_to": "2026-06-15", "limit": 500}
+    moi = str(t["tuteur"].id)
+
+    async def lignes(**f):
+        r = await client.get(f"{API}/admin/usage-logs", headers=t["ha"], params={**p, **f})
+        assert r.status_code == 200, r.text
+        return r.json()["total"], [x for x in r.json()["items"] if x["user_id"] == moi]
+
+    _, tout = await lignes()
+    assert [x["feature"] for x in tout] == ["seance", "seance", "rapports", "seance"]     # plus récent d'abord
+    _, seances = await lignes(feature="seance")
+    assert [x["seance_id"] for x in seances] == ids                                       # séance manquée absente
+    assert [x["duration_seconds"] for x in seances] == [None, None, 45 * 60]              # jamais de durée inférée
+    assert [x["seance_libelle"] for x in seances] == ["CE1", "CE1 · Lecture", "CE1 · Lecture"]
+    assert [x["seance_statut"] for x in seances] == ["en_cours", "terminee", "terminee"]
+    assert seances[1]["seance_auto_closed"] is True
+    _, rapports = await lignes(feature="rapports")
+    assert [(x["duration_seconds"], x["seance_id"]) for x in rapports] == [(20, None)]
+    assert (await lignes(user_role="superviseur"))[1] == []
+
+    total, _ = await lignes()
+    stats = (await client.get(f"{API}/admin/usage-logs/stats", headers=t["ha"], params=p)).json()
+    assert stats["total"] == total == sum(x["count"] for x in stats["by_feature"])
+    # Pagination sans doublon ni perte sur les deux sources.
+    vus = []
+    for skip in range(0, total, 3):
+        r = await client.get(f"{API}/admin/usage-logs", headers=t["ha"], params={**p, "skip": skip, "limit": 3})
+        vus += [x["id"] for x in r.json()["items"]]
+    assert len(vus) == len(set(vus)) == total
+
+    r = await client.get(f"{API}/admin/usage-logs/export/csv", headers=t["ha"], params={**p, "feature": "seance"})
+    ligne = next(x for x in csv.DictReader(io.StringIO(r.text)) if x["Séance ID"] == ids[2])
+    assert ligne["Durée (secondes)"] == "2700" and ligne["Séance"] == "CE1 · Lecture"
+    # L'export analytique ne contient que des écrans : les séances ont leur table.
+    z, _ = await _pack(client, t["ha"], campagne_id=str(t["camp"].id), tuteur_id=moi, superviseur_id=str(t["sup"].id))
+    assert [x["ecran_code"] for x in _lire(z, "tables/logs_utilisation.csv")] == ["rapports"]
+
+
 async def test_export_et_logs_ne_cloturent_aucune_seance(client, tag):
     t = await _terrain(client, tag)
     debut = datetime.now(timezone.utc) - timedelta(hours=30)

@@ -4,6 +4,12 @@ Routes :
   GET /admin/usage-logs        → liste paginée des événements
   GET /admin/usage-logs/stats  → agrégats par fonctionnalité et par rôle
 
+Deux sources sont réunies à la lecture, sans recopie :
+  - `usage_logs` : ouvertures d'écrans (durée = temps passé sur l'écran) ;
+  - `seances`    : séances de chronomètre (durée = durée observée de la séance).
+L'app n'envoie pas d'événement au démarrage ni à l'arrêt du chronomètre : la
+table des séances est la source de ces lignes, historique compris.
+
 Lecture seule : ces routes ne clôturent aucune séance (APP-21). La clôture des
 séances oubliées est faite par la tâche de fond (app/services/maintenance.py).
 """
@@ -18,20 +24,23 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import String, and_, case, cast, func, literal, null, select, union_all
 
 from app.core.deps import AdminUser, DB
 from app.core.export_utils import sanitize_cell
 from app.core.pagination import Page, Pagination
-from app.models.seance import Seance
+from app.models.seance import Seance, SeanceStatus
 from app.models.usage_log import ECRANS_RENOMMES, UsageLog, code_ecran
+from app.models.user import User
+
+SEANCE = "seance"   # code des lignes issues de la table des séances
 
 FEATURE_LABELS: dict[str, str] = {
     "accueil": "Accueil", "planning": "Planning",
     "rapports": "Rapports", "rapport_journalier": "Rapport journalier",
     "ressources": "Ressources", "evaluations": "Évaluations",
     "presences": "Présences", "difficultes": "Difficultés",
-    "remarques": "Remarques", "profil": "Profil", "visites": "Visites",
+    "remarques": "Remarques", "profil": "Profil", "visites": "Visites", SEANCE: "Séance (chronomètre)",
     "timer_start": "Timer — Démarrage", "timer_pause": "Timer — Pause",
     "timer_resume": "Timer — Reprise", "timer_stop": "Timer — Arrêt",
 }
@@ -50,6 +59,8 @@ class UsageLogOut(BaseModel):
     seance_id:         Optional[str]  = None
     duration_seconds:  Optional[int]  = None
     seance_auto_closed: Optional[bool] = None
+    seance_libelle:    Optional[str]  = None   # classe · activité
+    seance_statut:     Optional[str]  = None   # en_cours | terminee | annulee
     created_at: str
 
 
@@ -85,12 +96,46 @@ def _codes_stockes(feature: str) -> list[str]:
     return [code, *(ancien for ancien, actuel in ECRANS_RENOMMES.items() if actuel == code)]
 
 
-def _date_filters(query, date_from: Optional[date], date_to: Optional[date]):
+def _evenements():
+    """Ouvertures d'écrans et séances, avec les mêmes colonnes."""
+    ecrans = select(
+        UsageLog.id.label("id"), UsageLog.user_id.label("user_id"), UsageLog.user_name.label("user_name"),
+        UsageLog.user_role.label("user_role"), UsageLog.user_code.label("user_code"),
+        UsageLog.feature.label("feature"), UsageLog.seance_id.label("seance_id"),
+        UsageLog.duration_seconds.label("duration_seconds"), UsageLog.created_at.label("created_at"),
+        Seance.classe.label("classe"), Seance.matiere.label("matiere"),
+        cast(Seance.status, String).label("statut"), Seance.auto_closed.label("auto_closed"),
+    ).outerjoin(Seance, Seance.id == UsageLog.seance_id)
+    # Durée OBSERVÉE seulement, comme dans l'export analytique (APP-21) : une
+    # clôture automatique ou une récupération n'a pas de durée.
+    observee = and_(
+        Seance.status == SeanceStatus.terminee, Seance.auto_closed.is_(False),
+        func.coalesce(Seance.cloture_mode, "").not_in(("automatique", "recuperation")),
+    )
+    seances = select(
+        Seance.id, Seance.teacher_id, User.name, cast(User.role, String), User.phone,
+        literal(SEANCE), Seance.id,
+        case((observee, Seance.duree_minutes * 60), else_=null()), Seance.started_at,
+        Seance.classe, Seance.matiere, cast(Seance.status, String), Seance.auto_closed,
+    ).join(User, User.id == Seance.teacher_id).where(Seance.started_at.isnot(None))
+    return union_all(ecrans, seances).subquery("evenements")
+
+
+def _filtrer(query, ev, date_from: Optional[date], date_to: Optional[date],
+             feature: Optional[str] = None, user_role: Optional[str] = None):
     if date_from:
-        query = query.where(UsageLog.created_at >= datetime.combine(date_from, time.min, tzinfo=timezone.utc))
+        query = query.where(ev.c.created_at >= datetime.combine(date_from, time.min, tzinfo=timezone.utc))
     if date_to:
-        query = query.where(UsageLog.created_at <= datetime.combine(date_to, time.max, tzinfo=timezone.utc))
+        query = query.where(ev.c.created_at <= datetime.combine(date_to, time.max, tzinfo=timezone.utc))
+    if feature:
+        query = query.where(ev.c.feature.in_(_codes_stockes(feature)))
+    if user_role:
+        query = query.where(ev.c.user_role == user_role)
     return query
+
+
+def _libelle_seance(r) -> Optional[str]:
+    return " · ".join(x for x in (r.classe, r.matiere) if x and x != "—") or None
 
 
 @router.get("", response_model=Page[UsageLogOut])
@@ -106,27 +151,12 @@ async def list_usage_logs(
     d_from = _parse_date(date_from, "date_from")
     d_to   = _parse_date(date_to,   "date_to")
 
-    base = select(UsageLog).order_by(UsageLog.created_at.desc())
-    base = _date_filters(base, d_from, d_to)
-    if feature:
-        base = base.where(UsageLog.feature.in_(_codes_stockes(feature)))
-    if user_role:
-        base = base.where(UsageLog.user_role == user_role)
-
-    total = (await db.execute(
-        select(func.count()).select_from(base.subquery())
-    )).scalar_one()
-
-    rows = (await db.execute(base.offset(page.skip).limit(page.limit))).scalars().all()
-
-    # Résoudre en 1 requête le statut auto_closed des séances référencées
-    seance_ids = {r.seance_id for r in rows if r.seance_id}
-    auto_closed_map: dict = {}
-    if seance_ids:
-        seance_rows = (await db.execute(
-            select(Seance.id, Seance.auto_closed).where(Seance.id.in_(seance_ids))
-        )).all()
-        auto_closed_map = {row.id: row.auto_closed for row in seance_rows}
+    ev = _evenements()
+    base = _filtrer(select(ev), ev, d_from, d_to, feature, user_role)
+    total = (await db.execute(select(func.count()).select_from(base.subquery()))).scalar_one()
+    rows = (await db.execute(
+        base.order_by(ev.c.created_at.desc(), ev.c.id).offset(page.skip).limit(page.limit)
+    )).all()
 
     items = [
         UsageLogOut(
@@ -138,7 +168,9 @@ async def list_usage_logs(
             feature=code_ecran(r.feature),
             seance_id=str(r.seance_id) if r.seance_id else None,
             duration_seconds=r.duration_seconds,
-            seance_auto_closed=auto_closed_map.get(r.seance_id) if r.seance_id else None,
+            seance_auto_closed=r.auto_closed,
+            seance_libelle=_libelle_seance(r),
+            seance_statut=r.statut,
             created_at=r.created_at.isoformat(),
         )
         for r in rows
@@ -160,18 +192,14 @@ async def export_usage_logs_csv(
     d_from = _parse_date(date_from, "date_from")
     d_to   = _parse_date(date_to,   "date_to")
 
-    base = select(UsageLog).order_by(UsageLog.created_at.desc())
-    base = _date_filters(base, d_from, d_to)
-    if feature:
-        base = base.where(UsageLog.feature.in_(_codes_stockes(feature)))
-    if user_role:
-        base = base.where(UsageLog.user_role == user_role)
-
-    rows = (await db.execute(base)).scalars().all()
+    ev = _evenements()
+    rows = (await db.execute(
+        _filtrer(select(ev), ev, d_from, d_to, feature, user_role).order_by(ev.c.created_at.desc(), ev.c.id)
+    )).all()
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Utilisateur", "Code acteur", "Rôle", "Fonctionnalité", "Séance ID", "Durée (secondes)", "Date"])
+    writer.writerow(["Utilisateur", "Code acteur", "Rôle", "Fonctionnalité", "Séance ID", "Durée (secondes)", "Date", "Séance"])
     for r in rows:
         writer.writerow([sanitize_cell(v) for v in (
             r.user_name,
@@ -181,6 +209,7 @@ async def export_usage_logs_csv(
             str(r.seance_id) if r.seance_id else "",
             r.duration_seconds if r.duration_seconds is not None else "",
             r.created_at.isoformat(),
+            _libelle_seance(r) or "",
         )])
     output.seek(0)
     return StreamingResponse(
@@ -200,29 +229,17 @@ async def usage_stats(
     d_from = _parse_date(date_from, "date_from")
     d_to   = _parse_date(date_to,   "date_to")
 
-    total_q = _date_filters(select(func.count()).select_from(UsageLog), d_from, d_to)
-    total = (await db.execute(total_q)).scalar_one()
+    ev = _evenements()
+    lignes = (await db.execute(_filtrer(
+        select(ev.c.user_role, ev.c.feature, func.count().label("nb")), ev, d_from, d_to,
+    ).group_by(ev.c.user_role, ev.c.feature))).all()
 
-    feat_q = _date_filters(
-        select(UsageLog.feature, func.count().label("count"))
-        .group_by(UsageLog.feature)
-        .order_by(func.count().desc()),
-        d_from, d_to,
-    )
     par_ecran: Counter[str] = Counter()
-    for row in (await db.execute(feat_q)).all():
-        par_ecran[code_ecran(row.feature)] += row.count
-    by_feature = [FeatureStat(feature=e, count=n) for e, n in par_ecran.most_common()]
-
-    role_q = _date_filters(
-        select(UsageLog.user_role, UsageLog.feature, func.count().label("count"))
-        .group_by(UsageLog.user_role, UsageLog.feature)
-        .order_by(func.count().desc()),
-        d_from, d_to,
-    )
     par_role: Counter[tuple[str, str]] = Counter()
-    for row in (await db.execute(role_q)).all():
-        par_role[(row.user_role, code_ecran(row.feature))] += row.count
+    for l in lignes:
+        par_ecran[code_ecran(l.feature)] += l.nb
+        par_role[(l.user_role, code_ecran(l.feature))] += l.nb
+    by_feature = [FeatureStat(feature=e, count=n) for e, n in par_ecran.most_common()]
     by_role = [RoleFeatureStat(user_role=r, feature=e, count=n) for (r, e), n in par_role.most_common()]
 
-    return UsageStatsOut(total=total, by_feature=by_feature, by_role=by_role)
+    return UsageStatsOut(total=sum(par_ecran.values()), by_feature=by_feature, by_role=by_role)
