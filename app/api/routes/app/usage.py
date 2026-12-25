@@ -15,6 +15,8 @@ from typing import Optional
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel
+from sqlalchemy import and_, func
+from sqlalchemy.dialects.postgresql import insert
 
 from app.core.deps import DB, MobileUser
 from app.models.usage_log import UsageLog
@@ -22,23 +24,30 @@ from app.models.usage_log import UsageLog
 router = APIRouter(prefix="/usage", tags=["App — Utilisation"])
 
 # Fonctionnalités reconnues (évite de stocker des valeurs arbitraires).
-# "timer" est conservé pour compatibilité avec les anciennes versions de
-# l'app mobile qui n'envoient pas encore les 4 actions détaillées ci-dessous.
+# "timer" : code envoyé par les anciennes versions à l'ouverture de l'accueil
+# (voir ECRANS_RENOMMES) ; les versions récentes envoient "accueil".
 ALLOWED_FEATURES = {
     "accueil", "planning", "timer", "rapports", "rapport_journalier",
     "ressources", "evaluations", "presences", "difficultes", "remarques",
-    "profil",
+    "profil", "visites",
     "timer_start", "timer_pause", "timer_resume", "timer_stop",
 }
 
 
+# Au-delà, la durée vient d'une horloge déréglée : elle est ignorée, pas l'événement.
+DUREE_MAX_SECONDES = 24 * 3600
+
+
 class UsageEventIn(BaseModel):
+    # Identifiant de la visite d'écran, généré par l'app : le même est renvoyé
+    # à la fermeture avec la durée, et un renvoi ne crée pas de doublon.
+    id: Optional[uuid.UUID] = None
     feature: str
     # Horodatage côté client (optionnel — utile pour les envois différés offline)
     at: str | None = None
-    # Renseignés pour les événements timer_* : relient le log à la séance
-    # concernée et, sur timer_stop, à la durée calculée par l'app (secondes).
+    # Événements timer_* : séance concernée.
     seance_id: Optional[str] = None
+    # Temps passé sur l'écran, en secondes (timer_stop : durée de la séance).
     duration_seconds: Optional[int] = None
 
 
@@ -54,12 +63,14 @@ async def record_usage(body: UsageBatchIn, current_user: MobileUser, db: DB) -> 
         feature = (ev.feature or "").strip().lower()
         if feature not in ALLOWED_FEATURES:
             continue
-        created_at = now
+        survenu_at = now
         if ev.at:
             try:
-                created_at = datetime.fromisoformat(ev.at.replace("Z", "+00:00"))
+                survenu_at = datetime.fromisoformat(ev.at.replace("Z", "+00:00"))
             except ValueError:
-                created_at = now
+                survenu_at = now
+            if survenu_at.tzinfo is None:
+                survenu_at = survenu_at.replace(tzinfo=timezone.utc)
 
         seance_uuid: uuid.UUID | None = None
         if ev.seance_id:
@@ -68,17 +79,32 @@ async def record_usage(body: UsageBatchIn, current_user: MobileUser, db: DB) -> 
             except ValueError:
                 seance_uuid = None
 
-        db.add(UsageLog(
-            id=uuid.uuid4(),
+        duree = ev.duration_seconds
+        if duree is not None and not 0 <= duree <= DUREE_MAX_SECONDES:
+            duree = None
+
+        q = insert(UsageLog).values(
+            id=ev.id or uuid.uuid4(),
             user_id=current_user.id,
             user_name=current_user.name,
             user_role=current_user.role.value,
             user_code=current_user.phone,
             feature=feature,
             seance_id=seance_uuid,
-            duration_seconds=ev.duration_seconds if feature == "timer_stop" else None,
-            created_at=created_at,
-            updated_at=created_at,
+            duration_seconds=duree,
+            created_at=survenu_at,
+            received_at=now,
+            updated_at=now,
+        )
+        # Visite déjà reçue : seule la durée est complétée (jamais raccourcie),
+        # et seulement par le compte qui a créé l'événement.
+        await db.execute(q.on_conflict_do_update(
+            index_elements=[UsageLog.id],
+            set_={"duration_seconds": q.excluded.duration_seconds, "updated_at": now},
+            where=and_(
+                UsageLog.user_id == current_user.id,
+                q.excluded.duration_seconds > func.coalesce(UsageLog.duration_seconds, -1),
+            ),
         ))
         recorded += 1
 

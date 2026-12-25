@@ -3,11 +3,15 @@
 Routes :
   GET /admin/usage-logs        → liste paginée des événements
   GET /admin/usage-logs/stats  → agrégats par fonctionnalité et par rôle
+
+Lecture seule : ces routes ne clôturent aucune séance (APP-21). La clôture des
+séances oubliées est faite par la tâche de fond (app/services/maintenance.py).
 """
 from __future__ import annotations
 
 import csv
 import io
+from collections import Counter
 from datetime import date, datetime, time, timezone
 from typing import Optional
 
@@ -20,14 +24,14 @@ from app.core.deps import AdminUser, DB
 from app.core.export_utils import sanitize_cell
 from app.core.pagination import Page, Pagination
 from app.models.seance import Seance
-from app.models.usage_log import UsageLog
+from app.models.usage_log import ECRANS_RENOMMES, UsageLog, code_ecran
 
 FEATURE_LABELS: dict[str, str] = {
-    "accueil": "Accueil", "planning": "Planning", "timer": "Timer",
+    "accueil": "Accueil", "planning": "Planning",
     "rapports": "Rapports", "rapport_journalier": "Rapport journalier",
     "ressources": "Ressources", "evaluations": "Évaluations",
     "presences": "Présences", "difficultes": "Difficultés",
-    "remarques": "Remarques", "profil": "Profil",
+    "remarques": "Remarques", "profil": "Profil", "visites": "Visites",
     "timer_start": "Timer — Démarrage", "timer_pause": "Timer — Pause",
     "timer_resume": "Timer — Reprise", "timer_stop": "Timer — Arrêt",
 }
@@ -75,6 +79,12 @@ def _parse_date(value: Optional[str], field: str) -> Optional[date]:
         raise HTTPException(status_code=422, detail=f"{field} invalide (format YYYY-MM-DD).")
 
 
+def _codes_stockes(feature: str) -> list[str]:
+    """Codes en base pour un écran : le code actuel et ses anciens noms."""
+    code = code_ecran(feature)
+    return [code, *(ancien for ancien, actuel in ECRANS_RENOMMES.items() if actuel == code)]
+
+
 def _date_filters(query, date_from: Optional[date], date_to: Optional[date]):
     if date_from:
         query = query.where(UsageLog.created_at >= datetime.combine(date_from, time.min, tzinfo=timezone.utc))
@@ -93,16 +103,13 @@ async def list_usage_logs(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
 ) -> Page[UsageLogOut]:
-    # Cron paresseux : clôture les séances "en_cours" oubliées depuis 4h+
-    # avant d'afficher la liste, pour que les logs timer reflètent l'état réel.
-
     d_from = _parse_date(date_from, "date_from")
     d_to   = _parse_date(date_to,   "date_to")
 
     base = select(UsageLog).order_by(UsageLog.created_at.desc())
     base = _date_filters(base, d_from, d_to)
     if feature:
-        base = base.where(UsageLog.feature == feature)
+        base = base.where(UsageLog.feature.in_(_codes_stockes(feature)))
     if user_role:
         base = base.where(UsageLog.user_role == user_role)
 
@@ -128,7 +135,7 @@ async def list_usage_logs(
             user_name=r.user_name,
             user_role=r.user_role,
             user_code=r.user_code,
-            feature=r.feature,
+            feature=code_ecran(r.feature),
             seance_id=str(r.seance_id) if r.seance_id else None,
             duration_seconds=r.duration_seconds,
             seance_auto_closed=auto_closed_map.get(r.seance_id) if r.seance_id else None,
@@ -156,7 +163,7 @@ async def export_usage_logs_csv(
     base = select(UsageLog).order_by(UsageLog.created_at.desc())
     base = _date_filters(base, d_from, d_to)
     if feature:
-        base = base.where(UsageLog.feature == feature)
+        base = base.where(UsageLog.feature.in_(_codes_stockes(feature)))
     if user_role:
         base = base.where(UsageLog.user_role == user_role)
 
@@ -170,7 +177,7 @@ async def export_usage_logs_csv(
             r.user_name,
             r.user_code or "",
             ROLE_LABELS.get(r.user_role, r.user_role),
-            FEATURE_LABELS.get(r.feature, r.feature),
+            FEATURE_LABELS.get(code_ecran(r.feature), r.feature),
             str(r.seance_id) if r.seance_id else "",
             r.duration_seconds if r.duration_seconds is not None else "",
             r.created_at.isoformat(),
@@ -202,10 +209,10 @@ async def usage_stats(
         .order_by(func.count().desc()),
         d_from, d_to,
     )
-    by_feature = [
-        FeatureStat(feature=row.feature, count=row.count)
-        for row in (await db.execute(feat_q)).all()
-    ]
+    par_ecran: Counter[str] = Counter()
+    for row in (await db.execute(feat_q)).all():
+        par_ecran[code_ecran(row.feature)] += row.count
+    by_feature = [FeatureStat(feature=e, count=n) for e, n in par_ecran.most_common()]
 
     role_q = _date_filters(
         select(UsageLog.user_role, UsageLog.feature, func.count().label("count"))
@@ -213,9 +220,9 @@ async def usage_stats(
         .order_by(func.count().desc()),
         d_from, d_to,
     )
-    by_role = [
-        RoleFeatureStat(user_role=row.user_role, feature=row.feature, count=row.count)
-        for row in (await db.execute(role_q)).all()
-    ]
+    par_role: Counter[tuple[str, str]] = Counter()
+    for row in (await db.execute(role_q)).all():
+        par_role[(row.user_role, code_ecran(row.feature))] += row.count
+    by_role = [RoleFeatureStat(user_role=r, feature=e, count=n) for (r, e), n in par_role.most_common()]
 
     return UsageStatsOut(total=total, by_feature=by_feature, by_role=by_role)

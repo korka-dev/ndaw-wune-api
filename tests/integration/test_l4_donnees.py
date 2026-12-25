@@ -10,7 +10,7 @@ import io
 import json
 import uuid
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 
 from app.core.database import AsyncSessionLocal
@@ -18,8 +18,9 @@ from app.models.evaluation_eleve import EvaluationEleve
 from app.models.evaluation_sujet import EvaluationSujet
 from app.models.evaluation_tirage import EvaluationTirage
 from app.models.rapport_journalier import RapportJournalier
+from app.models.seance import Seance, SeanceStatus
 from app.models.session import ProgramSession, SessionStatus, TeacherSession
-from app.models.user import UserRole
+from app.models.user import User, UserRole
 
 from .conftest import bearer, create_eleve, create_school, create_user, login
 
@@ -333,3 +334,77 @@ async def test_manifeste_et_dictionnaire_coherents(client, tag):
     assert set(entete) == vars_rapports
     assert m["schema_version"] and m["borne_snapshot"] and m["fuseau"] == "Africa/Dakar"
     assert m["bilan_qualite"]["rapports_exportes"] == 1
+
+
+# ── Logs d'utilisation de l'app dans l'archive ────────────────────────────
+
+USAGE = f"{API}/app/usage"
+
+
+async def test_logs_utilisation_dans_archive(client, tag):
+    t = await _terrain(client, tag)
+    hs = bearer(await login(client, t["sup"]))
+    tel = f"70{int(tag[:6], 16) % 10**7:07d}"
+    async with AsyncSessionLocal() as s:
+        (await s.get(User, t["tuteur"].id)).phone = tel
+        await s.commit()
+    p = {"campagne_id": str(t["camp"].id), "tuteur_id": str(t["tuteur"].id), "superviseur_id": str(t["sup"].id)}
+    vid = str(uuid.uuid4())
+    jour = "2026-06-15T09:00:00.000Z"
+    ouverture = {"id": vid, "feature": "accueil", "at": jour}
+    # Ouverture, puis fermeture avec la durée ; un renvoi tardif de l'ouverture
+    # ou d'une durée plus courte ne change rien : une seule ligne.
+    for ev in (ouverture, {**ouverture, "duration_seconds": 95}, ouverture, {**ouverture, "duration_seconds": 10}):
+        assert (await client.post(USAGE, headers=t["ht"], json={"events": [ev]})).status_code == 201
+    # Un autre compte ne peut pas modifier cet événement.
+    await client.post(USAGE, headers=hs, json={"events": [{**ouverture, "duration_seconds": 999}]})
+    # Ancienne version de l'app : ni identifiant ni durée, accueil nommé « timer ».
+    await client.post(USAGE, headers=t["ht"], json={"events": [{"feature": "timer", "at": "2026-06-16T09:00:00"}]})
+    # Superviseur : écran Visites, durée aberrante ignorée ; hors campagne : exclu.
+    await client.post(USAGE, headers=hs, json={"events": [
+        {"feature": "visites", "at": jour, "duration_seconds": 10**7}, {"feature": "visites", "at": "2025-06-15T09:00:00Z"}]})
+
+    z, m = await _pack(client, t["ha"], **p)
+    brut = z.read("tables/logs_utilisation.csv").decode()
+    assert brut.splitlines()[0] == "log_id,acteur_id,role_acteur,ecran_code,survenu_at,duree_sec,recu_at"
+    assert t["tuteur"].name not in brut and tel not in brut
+    logs = _lire(z, "tables/logs_utilisation.csv")
+    assert len(logs) == 3 and len({x["log_id"] for x in logs}) == 3
+    mesure = next(x for x in logs if x["log_id"] == vid)
+    assert mesure["ecran_code"] == "accueil" and mesure["duree_sec"] == "95" and mesure["role_acteur"] == "enseignant"
+    assert mesure["survenu_at"] == "2026-06-15T09:00:00+00:00"        # heure du téléphone
+    assert abs(datetime.now(timezone.utc) - datetime.fromisoformat(mesure["recu_at"])) < timedelta(minutes=5)
+    ancien = next(x for x in logs if x["survenu_at"].startswith("2026-06-16"))
+    assert ancien["ecran_code"] == "accueil" and ancien["duree_sec"] == ""
+    visite = next(x for x in logs if x["role_acteur"] == "superviseur")
+    assert visite["ecran_code"] == "visites" and visite["duree_sec"] == ""
+    assert {x["acteur_id"] for x in logs} <= {a["acteur_id"] for a in _lire(z, "tables/acteurs.csv")}
+
+    fiche = next(f for f in m["fichiers"] if f["table"] == "logs_utilisation")
+    assert fiche["lignes"] == 3 and fiche["statut"] == "disponible"
+    dico = [d["variable"] for d in _lire(z, "dictionnaire.csv") if d["table"] == "logs_utilisation"]
+    assert dico == brut.splitlines()[0].split(",")
+
+    # Page admin : ancien et nouveau code réunis sous « accueil ».
+    r = await client.get(f"{API}/admin/usage-logs", headers=t["ha"], params={"feature": "accueil", "limit": 100})
+    miens = [x for x in r.json()["items"] if x["user_id"] == str(t["tuteur"].id)]
+    assert len(miens) == 2 and {x["feature"] for x in miens} == {"accueil"}
+    stats = (await client.get(f"{API}/admin/usage-logs/stats", headers=t["ha"])).json()
+    assert "timer" not in {x["feature"] for x in stats["by_feature"]}
+
+
+async def test_export_et_logs_ne_cloturent_aucune_seance(client, tag):
+    t = await _terrain(client, tag)
+    debut = datetime.now(timezone.utc) - timedelta(hours=30)
+    async with AsyncSessionLocal() as s:
+        seance = Seance(teacher_id=t["tuteur"].id, session_id=t["camp"].id, date_seance=debut, started_at=debut,
+                        status=SeanceStatus.en_cours, classe="CE1", matiere="Lecture")
+        s.add(seance)
+        await s.commit()
+        sid, maj = seance.id, seance.updated_at
+    await _pack(client, t["ha"], campagne_id=str(t["camp"].id))
+    for chemin in ("", "/export/csv", "/stats"):
+        assert (await client.get(f"{API}/admin/usage-logs{chemin}", headers=t["ha"])).status_code == 200
+    async with AsyncSessionLocal() as s:
+        apres = await s.get(Seance, sid)
+        assert apres.status == SeanceStatus.en_cours and not apres.auto_closed and apres.updated_at == maj

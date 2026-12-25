@@ -50,6 +50,7 @@ from app.models.school_classe import SchoolClasse
 from app.models.seance import Seance
 from app.models.session import ProgramSession, TeacherSession
 from app.models.supervisor_presence import SupervisorPresenceCheck
+from app.models.usage_log import UsageLog, code_ecran
 from app.models.user import User, UserRole
 
 SCHEMA_VERSION = "1.0"
@@ -739,6 +740,46 @@ async def b_pointages(ctx: Contexte) -> list[dict]:
     } for p in (await ctx.db.execute(q.order_by(SupervisorPresenceCheck.date_jour, SupervisorPresenceCheck.id))).scalars()]
 
 
+async def b_logs_utilisation(ctx: Contexte) -> list[dict]:
+    """Ouvertures d'écrans de l'app. Même périmètre d'acteurs que `acteurs` :
+    chaque acteur_id se joint. Un événement n'est rattaché à aucune campagne :
+    le filtre campagne retient ceux survenus entre ses dates."""
+    f = ctx.f
+    recu = func.coalesce(UsageLog.received_at, UsageLog.created_at)
+    q = (select(UsageLog.id, UsageLog.user_id, UsageLog.user_role, UsageLog.feature, UsageLog.created_at,
+                UsageLog.duration_seconds, UsageLog.received_at, UsageLog.updated_at)
+         .join(User, User.id == UsageLog.user_id)
+         .where(User.role.in_([UserRole.enseignant, UserRole.superviseur])))
+    if f.recu_depuis:
+        q = q.where(recu >= f.recu_depuis)
+    if f.recu_jusqua:
+        q = q.where(recu <= f.recu_jusqua)
+    perim = await tuteurs_perimetre(ctx)
+    if perim is not None:
+        sups = User.id == f.superviseur_id if f.superviseur_id else User.role == UserRole.superviseur
+        q = q.where(or_(User.id.in_(perim), sups))
+    debut, fin = [f.date_debut], [f.date_fin]
+    if f.campagne_id:
+        camp = await ctx.db.get(ProgramSession, f.campagne_id)
+        if camp is None:
+            return []
+        debut.append(camp.date_debut)
+        fin.append(camp.date_fin)
+    jour_min = max((d for d in debut if d), default=None)
+    jour_max = min((d for d in fin if d), default=None)
+    rows = []
+    for r in (await ctx.db.execute(q.order_by(UsageLog.created_at, UsageLog.id))).all():
+        jour = jour_dakar(r.created_at)
+        if (jour_min and jour < jour_min) or (jour_max and jour > jour_max):
+            continue
+        rows.append({
+            "log_id": r.id, "acteur_id": r.user_id, "role_acteur": r.user_role,
+            "ecran_code": code_ecran(r.feature), "survenu_at": r.created_at,
+            "duree_sec": r.duration_seconds, "recu_at": r.received_at, "updated_at": r.updated_at,
+        })
+    return rows
+
+
 async def _eleves_autorises(ctx: Contexte) -> Optional[set[uuid.UUID]]:
     """Élèves couverts par les filtres école / IEF / commune / tuteur (la
     campagne d'une évaluation se filtre sur l'évaluation elle-même)."""
@@ -1122,6 +1163,18 @@ TABLES: list[Table] = [
         C("visite_id", "identifiant", "Visite"), C("item_id", "code", "Item"), C("version_grille", "code", "Version"),
         C("reponse_code", "code", "Réponse"), C("applicable", "booleen", "Applicable"), C("renseigne", "booleen", "Renseigné"),
     ], None, "non_collecte", "Voir visites_supervision.", None),
+    # Ajoutée en fin de catalogue : l'ordre des tables existantes ne change pas.
+    Table("logs_utilisation", "Une ouverture d'écran de l'application mobile", "log_id", [
+        C("log_id", "identifiant", "Événement", "technique"),
+        C("acteur_id", "identifiant", "Acteur (même identifiant que dans acteurs)", "reference"),
+        C("role_acteur", "code", "Rôle au moment de l'événement", "technique", "enseignant|superviseur"),
+        C("ecran_code", "code", "Écran ouvert (accueil = ancien code « timer »)", "technique",
+          "accueil|rapports|ressources|evaluations|presences|difficultes|visites|remarques"),
+        C("survenu_at", "horodatage", "Ouverture de l'écran, heure du téléphone", "technique"),
+        C("duree_sec", "entier", "Temps passé sur l'écran, en secondes (vide = non mesuré)", "technique"),
+        C("recu_at", "horodatage", "Réception serveur (vide = antérieure à son enregistrement)", "technique"),
+    ], b_logs_utilisation, note="Logs d'utilisation : duree_sec n'est mesurée que par les versions de l'application "
+       "qui l'envoient, et recu_at n'existe que depuis son ajout au serveur ; vide avant, jamais estimé."),
 ]
 
 TABLES_PAR_NOM = {t.nom: t for t in TABLES}

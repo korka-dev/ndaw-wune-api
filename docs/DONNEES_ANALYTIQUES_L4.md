@@ -82,7 +82,7 @@ manifest.json      filtres, borne, conventions, nombre de lignes par fichier, bi
 LISEZMOI.txt       mode d'emploi lisible
 ```
 
-Tables : `campagnes`, `ecoles`, `classes`, `acteurs`, `affectations`, `eleves`, `inscriptions`, `planning`, `rapports_journaliers`, `absences_eleves`, `difficultes_signalees`, `besoins_appui`, `commentaires`, `reponses_questions`, `seances`, `pointages`, `evaluations`, `mouvements_eleves`, `dictionnaire_codes`.
+Tables : `campagnes`, `ecoles`, `classes`, `acteurs`, `affectations`, `eleves`, `inscriptions`, `planning`, `rapports_journaliers`, `absences_eleves`, `difficultes_signalees`, `besoins_appui`, `commentaires`, `reponses_questions`, `seances`, `pointages`, `evaluations`, `mouvements_eleves`, `dictionnaire_codes`, `logs_utilisation`.
 
 Ces modules **ne sont pas collectés** par l'application : `presences_eleves`, `calendrier_attendu`, `visites_supervision` et `items_supervision`. Leur fichier est fourni vide, avec les en-têtes et le statut `non_collecte` dans le manifeste. Ils ne sont jamais remplacés par une approximation.
 
@@ -92,6 +92,22 @@ Ces modules **ne sont pas collectés** par l'application : `presences_eleves`, `
 - Booléens : `1` ou `0`. Cellule vide = non renseigné (**jamais 0**).
 - Dates d'activité : `AAAA-MM-JJ` (Africa/Dakar). Horodatages : ISO 8601 avec fuseau.
 - Formules : un texte qui commence par `=`, `+`, `-`, `@` ou une tabulation, et qui n'est pas un nombre, est préfixé d'une apostrophe. `-3` reste un nombre.
+
+### Logs d'utilisation de l'application mobile
+
+`logs_utilisation.csv` contient une ligne par ouverture d'écran, pour les acteurs présents dans `acteurs.csv`. Aucun nom ni téléphone n'y figure, quel que soit le mode.
+
+| Colonne | Règle |
+|---|---|
+| `ecran_code` | `accueil` remplace l'ancien code « timer », qui était envoyé à l'ouverture de l'accueil et non au lancement du minuteur. Le code est traduit à la lecture : les lignes en base ne sont pas modifiées. |
+| `survenu_at` | Heure du téléphone. Elle peut être fausse si l'horloge de l'appareil est déréglée. |
+| `duree_sec` | Temps passé sur l'écran, hors arrière-plan et téléphone verrouillé. Vide = non mesuré (versions de l'application sans cette mesure, ou application arrêtée avant l'envoi). |
+| `recu_at` | Heure du serveur à la réception. Vide pour les événements reçus avant la migration `b6c7d8e9f0a1`. |
+
+- Un événement n'est rattaché à aucune campagne : le filtre `campagne_id` retient ceux qui sont survenus entre les dates de la campagne.
+- Versions sans mesure de durée : un événement par lancement de l'application et par écran. Versions avec mesure : un événement par visite. Le nombre d'événements augmente donc avec la mise à jour, sans que l'usage ait changé.
+- L'écran `visites` des superviseurs n'est enregistré que depuis cette même mise à jour du serveur : ses événements étaient refusés avant.
+- L'export ne clôture aucune séance. Il est lu en transaction `READ ONLY` ; seuls le journal d'audit et la date de dernière utilisation de la clé de service sont écrits, hors des données exportées.
 
 ### Évaluations unifiées (APP-36, REC12)
 

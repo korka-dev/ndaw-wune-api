@@ -7,14 +7,25 @@ quelles fonctionnalités sont les plus utilisées.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Index, Integer, String
+from sqlalchemy import DateTime, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 from app.models.base import TimestampMixin, UUIDMixin
+
+
+# Anciens codes d'écran → code actuel. L'app a longtemps envoyé « timer » à
+# l'ouverture de l'accueil (HomeScreen), jamais au lancement du minuteur. Les
+# lignes stockées ne sont pas réécrites : le code est traduit à la lecture.
+ECRANS_RENOMMES = {"timer": "accueil"}
+
+
+def code_ecran(feature: str) -> str:
+    return ECRANS_RENOMMES.get(feature, feature)
 
 
 class UsageLog(Base, UUIDMixin, TimestampMixin):
@@ -43,9 +54,13 @@ class UsageLog(Base, UUIDMixin, TimestampMixin):
     seance_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), nullable=True, index=True
     )
-    # Durée de la séance calculée par l'app, en secondes — renseignée sur
-    # l'événement timer_stop.
+    # Temps passé sur l'écran, mesuré par l'app, en secondes (pour timer_stop :
+    # durée de la séance). NULL = non mesuré : versions de l'app antérieures à
+    # la mesure, ou app fermée avant l'envoi. Jamais estimé.
     duration_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Heure du serveur à la réception ; created_at est l'heure du téléphone.
+    # NULL pour les événements reçus avant l'ajout de la colonne.
+    received_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     def __repr__(self) -> str:
         return f"<UsageLog {self.user_name!r} {self.feature!r}>"
